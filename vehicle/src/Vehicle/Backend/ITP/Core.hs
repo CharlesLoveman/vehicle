@@ -1,10 +1,15 @@
 module Vehicle.Backend.ITP.Core where
 
+import Control.Monad.IO.Class ()
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NonEmpty
+import Data.Map (Map)
+import Data.Map qualified as Map
 import GHC.Stack (HasCallStack)
+import Vehicle.Compile.Error (MonadBackend)
 import Vehicle.Compile.Print (prettyVerbose)
 import Vehicle.Data.AST.Expr.Scoped
+import Vehicle.Data.AST.Prog (GenericProg (..), Prog)
 import Vehicle.Data.Builtin.Core (BuiltinFunction (..), BuiltinType (..), DerivedFunction (..))
 import Vehicle.Data.Builtin.Decidability (DecidabilityBuiltin (..), DecidabilityBuiltinFunction (..))
 import Vehicle.Data.Builtin.Interface (BuiltinHasNatType)
@@ -12,6 +17,9 @@ import Vehicle.Data.Builtin.Interface.Print (PrintableBuiltin)
 import Vehicle.Data.Builtin.Standard.Normalise ()
 import Vehicle.Data.Code.Interface
 import Vehicle.Prelude
+import Vehicle.Verify.Core (PropertyAddress, PropertyName)
+import Vehicle.Verify.Specification (MultiProperty, SpecificationCacheIndex (..), multiPropertyAddresses)
+import Vehicle.Verify.Specification.IO (readPropertyResult, readSpecificationCacheIndex, specificationCacheIndexFileName)
 
 -------------------------------------------------------------------------------
 -- Utilities
@@ -85,6 +93,52 @@ builtinAppArgs b args = case b of
   StandardBuiltinDerivedFunction (QuantifyFinite _) -> NonEmpty.toList args
   DecidabilityBuiltinFunction (PropQuantifyFinite _) -> NonEmpty.toList args
   _ -> NonEmpty.filter (not . wasInsertedByCompiler) args
+
+applyVerificationCacheResults ::
+  (MonadBackend m, MonadStdIO m) =>
+  FilePath ->
+  Prog DecidabilityBuiltin ->
+  m (Prog DecidabilityBuiltin)
+applyVerificationCacheResults cachePath (Main decls) = do
+  let cacheIndexFile = specificationCacheIndexFileName cachePath
+  SpecificationCacheIndex {..} <- readSpecificationCacheIndex cacheIndexFile
+
+  transformedDecls <- traverse (applyVerificationCacheResultsToDecl cachePath $ Map.fromList properties) decls
+  return $ Main transformedDecls
+
+applyVerificationCacheResultsToDecl ::
+  (MonadBackend m, MonadStdIO m) =>
+  FilePath ->
+  Map PropertyName (MultiProperty PropertyAddress) ->
+  Decl DecidabilityBuiltin ->
+  m (Decl DecidabilityBuiltin)
+applyVerificationCacheResultsToDecl cachePath cachedProperties decl = case decl of
+  DefFunction p ident funSort@(FunctionDecl _ (Just AnnProperty)) typ body -> do
+    let propName = nameOf ident
+    status <- lookupPropertyStatus cachePath cachedProperties propName
+    case status of
+      -- Verified properties should export as true
+      True ->
+        return decl
+      -- Falsified properties should export as false
+      False -> do
+        let negated = App (Builtin p (DecidabilityBuiltinFunction PropNot)) [explicit body]
+        return $ DefFunction p ident funSort typ negated
+  -- Id for non-properties
+  _ -> return decl
+
+lookupPropertyStatus ::
+  (MonadStdIO m) =>
+  FilePath ->
+  Map PropertyName (MultiProperty PropertyAddress) ->
+  PropertyName ->
+  m Bool
+lookupPropertyStatus cachePath cachedProperties propName =
+  case Map.lookup propName cachedProperties of
+    Nothing -> fatalError $ "property " <+> quotePretty propName <+> " not found in cache"
+    Just multiProp -> do
+      let addresses = multiPropertyAddresses multiProp
+      and <$> traverse (readPropertyResult cachePath) addresses
 
 -------------------------------------------------------------------------------
 -- Error messages

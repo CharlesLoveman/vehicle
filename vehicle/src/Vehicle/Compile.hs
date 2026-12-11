@@ -18,7 +18,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import System.Directory (makeAbsolute)
 import Vehicle.Backend.ITP.Agda
-import Vehicle.Backend.ITP.Core (unsupportedBuiltinFeature)
+import Vehicle.Backend.ITP.Core (applyVerificationCacheResults, unsupportedBuiltinFeature)
 import Vehicle.Backend.ITP.Imandra
 import Vehicle.Backend.ITP.Isabelle
 import Vehicle.Backend.ITP.Rocq
@@ -85,7 +85,8 @@ data ITPOptions = ITPOptions
     outputFile :: Maybe FilePath,
     moduleName :: Maybe String,
     verificationCache :: Maybe FilePath,
-    constructiveReals :: Bool
+    constructiveReals :: Bool,
+    useCacheResults :: Bool
   }
   deriving stock (Show, Eq)
 
@@ -185,24 +186,31 @@ compileToITP roots ITPOptions {..} typedProg = do
   -- from any working directory.
   absCache <- liftIO $ traverse makeAbsolute verificationCache
 
+  -- replace each non-verified property in decProg with its negation
+  decProg' <- case (useCacheResults, absCache) of
+    (False, _) -> return decProg
+    (True, Nothing) -> fatalError "--use-cache-result requires --cache"
+    (True, Just cachePath) ->
+      applyVerificationCacheResults cachePath decProg
+
   -- Compile depending on the ITP
   logCompilerPass ITP $
     case itp of
       Agda -> do
         let agdaOptions = AgdaOptions absCache outputFile moduleName
-        agdaCode <- compileProgToAgda decProg agdaOptions
+        agdaCode <- compileProgToAgda decProg' agdaOptions
         writeAgdaFile outputFile agdaCode
       Rocq -> do
         let rocqOptions = RocqOptions absCache outputFile moduleName constructiveReals
-        rocqCode <- compileProgToRocq decProg rocqOptions
+        rocqCode <- compileProgToRocq decProg' rocqOptions
         writeRocqFile outputFile rocqCode
       Isabelle -> do
         let isabelleOptions = IsabelleOptions outputFile moduleName
-        isabelleCode <- compileProgToIsabelle decProg isabelleOptions
+        isabelleCode <- compileProgToIsabelle decProg' isabelleOptions
         writeIsabelleFile outputFile isabelleCode
       Imandra -> do
         let imandraOptions = ImandraOptions outputFile moduleName
-        imandraCode <- compileProgToImandra decProg imandraOptions
+        imandraCode <- compileProgToImandra decProg' imandraOptions
         writeImandraFile outputFile imandraCode
 
 -- | The ITP backends do not yet support case expressions. They are rejected

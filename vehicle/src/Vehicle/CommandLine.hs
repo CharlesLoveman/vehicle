@@ -318,6 +318,7 @@ compileITPParser =
     <*> modulePrefixOption
     <*> compileCacheParser
     <*> compileConstReals
+    <*> useCacheResultsParser
 
 --------------------------------------------------------------------------------
 -- Export mode
@@ -342,6 +343,7 @@ exportParser =
     <*> modulePrefixOption
     <*> optional exportCacheParser
     <*> compileConstReals
+    <*> useCacheResultsParser
 
 exportParserInfo :: ParserInfo ModeOptions
 exportParserInfo = info (Export <$> exportParser) exportDescription
@@ -623,6 +625,18 @@ compileConstReals =
     long "constructive-reals"
       <> short 'r'
       <> helpDoc (Just "Use constructive reals instead of mathcomp reals for Rocq.")
+
+useCacheResultsParser :: Parser Bool
+useCacheResultsParser =
+  switch $
+    long "use-cache-results"
+      <> short 'q'
+      <> helpDoc
+        ( Just
+            ( "Export non-verified properties as negated."
+                <> "Requires --cache."
+            )
+        )
 
 supportedOptions :: [String] -> Doc a
 supportedOptions opts = "Supported options: " <> lineIndent (vsep $ fmap (\v -> "*" <+> pretty v) opts)

@@ -1,0 +1,38 @@
+[
+  {
+    "name": "Agda",
+    "run": "vehicle compile itp -t Agda -s spec.vcl -c cache --use-cache-results -o Agda.agda",
+    "needs": [
+      "spec.vcl",
+      "fake.onnx",
+      "cache/.vcl-cache-index",
+      "cache/verifiedProp.vcl-result",
+      "cache/falsifiedProp.vcl-result",
+      "cache/mixedMultiProp-0.vcl-result",
+      "cache/mixedMultiProp-1.vcl-result"
+    ],
+    "produces": [
+      "Agda.agda"
+    ],
+    "ignore": {
+      "lines": ".*cache =.*"
+    }
+  },
+  {
+    "name": "Rocq",
+    "run": "vehicle compile itp -t Rocq -s spec.vcl -e verifiedProp -e falsifiedProp -c cache --use-cache-results -o Rocq.v",
+    "needs": [
+      "spec.vcl",
+      "fake.onnx",
+      "cache/.vcl-cache-index",
+      "cache/verifiedProp.vcl-result",
+      "cache/falsifiedProp.vcl-result"
+    ],
+    "produces": [
+      "Rocq.v"
+    ],
+    "ignore": {
+      "lines": ".*vehicle_validate.*"
+    }
+  }
+]

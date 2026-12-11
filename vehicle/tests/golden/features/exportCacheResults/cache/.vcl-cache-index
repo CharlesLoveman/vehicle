@@ -1,0 +1,74 @@
+{
+  "tag": "SpecificationCacheIndex",
+  "resourcesIntegrityInfo": {
+    "tag": "ResourcesIntegrityInfo",
+    "specificationSummary": {
+      "tag": "ResourceIntegrityInfo",
+      "name": "specification",
+      "filePath": "spec.vcl",
+      "fileHash": "f56488bb9f679d43c9b95f7bb53162e19ce945e3b62d0dda64f4c62e57931c2d"
+    },
+    "parameterSummaries": {},
+    "networkSummaries": [
+      {
+        "tag": "ResourceIntegrityInfo",
+        "name": "f",
+        "filePath": "fake.onnx",
+        "fileHash": "5133ca9da0a5613f86babd19c38e3a441432b864b020c257f02a119d95f3b389"
+      }
+    ],
+    "datasetSummaries": []
+  },
+  "properties": [
+    [
+      "verifiedProp",
+      {
+        "tag": "SingleProperty",
+        "contents": {
+          "tag": "PropertyAddress",
+          "propertyName": "verifiedProp",
+          "propertyIndices": []
+        }
+      }
+    ],
+    [
+      "falsifiedProp",
+      {
+        "tag": "SingleProperty",
+        "contents": {
+          "tag": "PropertyAddress",
+          "propertyName": "falsifiedProp",
+          "propertyIndices": []
+        }
+      }
+    ],
+    [
+      "mixedMultiProp",
+      {
+        "tag": "MultiProperty",
+        "contents": [
+          {
+            "tag": "SingleProperty",
+            "contents": {
+              "tag": "PropertyAddress",
+              "propertyName": "mixedMultiProp",
+              "propertyIndices": [
+                0
+              ]
+            }
+          },
+          {
+            "tag": "SingleProperty",
+            "contents": {
+              "tag": "PropertyAddress",
+              "propertyName": "mixedMultiProp",
+              "propertyIndices": [
+                1
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  ]
+}

@@ -21,15 +21,28 @@ data ExportOptions = ExportOptions
     output :: Maybe FilePath,
     moduleName :: Maybe String,
     verificationCache :: Maybe FilePath,
-    constructiveReals :: Bool
+    constructiveReals :: Bool,
+    useCacheResults :: Bool
   }
   deriving stock (Eq, Show)
 
 export :: (MonadStdIO IO) => LoggingSettings -> OutputAsJSON -> ExportOptions -> IO ()
 export loggingSettings outputAsJSON ExportOptions {..} = do
   itpOptions <-
-    case (specification, verificationCache) of
-      (Just spec, Nothing) ->
+    case (specification, verificationCache, useCacheResults) of
+      (Just spec, Just cache, True) ->
+        return $
+          mkITPOptions
+            spec
+            declarationsToCompile
+            networkLocations
+            datasetLocations
+            parameterValues
+            (Just cache)
+            True
+      (_, _, True) ->
+        fatalError "`--use-cache-results` requires both `--cache` and `--specification`."
+      (Just spec, Nothing, _) ->
         return $
           mkITPOptions
             spec
@@ -38,14 +51,15 @@ export loggingSettings outputAsJSON ExportOptions {..} = do
             datasetLocations
             parameterValues
             Nothing
-      (Nothing, Just _)
+            False
+      (Nothing, Just _, _)
         | not (null declarationsToCompile)
             || not (Map.null networkLocations)
             || not (Map.null datasetLocations)
             || not (Map.null parameterValues) ->
             fatalError
               "`--declaration`, `--network`, `--dataset`, and `--parameter` may only be used with `--specification`, not `--cache`."
-      (Nothing, Just cache) -> do
+      (Nothing, Just cache, _) -> do
         let cacheIndexFile = specificationCacheIndexFileName cache
         SpecificationCacheIndex {..} <- liftIO $ readSpecificationCacheIndex cacheIndexFile
         let spec = filePath $ specificationSummary resourcesIntegrityInfo
@@ -58,14 +72,15 @@ export loggingSettings outputAsJSON ExportOptions {..} = do
             (datasets resources)
             (parameters resources)
             (Just cache)
-      (Nothing, Nothing) ->
+            False
+      (Nothing, Nothing, _) ->
         fatalError "`vehicle export` requires exactly one of `--cache` or `--specification`."
-      (Just _, Just _) ->
+      (Just _, Just _, _) ->
         fatalError "`--cache` and `--specification` are mutually exclusive; provide exactly one."
 
   compile loggingSettings outputAsJSON $ ITPTarget itpOptions
   where
-    mkITPOptions spec decls networkLocs datasetLocs parameterVals cache =
+    mkITPOptions spec decls networkLocs datasetLocs parameterVals cache useCacheResultsFlag =
       ITPOptions
         { itp = target,
           specification = spec,
@@ -76,5 +91,6 @@ export loggingSettings outputAsJSON ExportOptions {..} = do
           outputFile = output,
           moduleName = moduleName,
           verificationCache = cache,
-          constructiveReals = constructiveReals
+          constructiveReals = constructiveReals,
+          useCacheResults = useCacheResultsFlag
         }
