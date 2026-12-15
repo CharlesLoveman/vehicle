@@ -10,7 +10,7 @@ where
 
 import Control.Monad.Except (MonadError (..))
 import Control.Monad.IO.Class (MonadIO (..))
-import Control.Monad.Reader (MonadReader, runReaderT)
+import Control.Monad.Reader (MonadReader, asks, local, runReaderT)
 import Data.Bifunctor (Bifunctor (..))
 import Data.Foldable (fold)
 import Data.List.NonEmpty (NonEmpty)
@@ -384,10 +384,16 @@ compileDecl opts = \case
     Just <$> compileRecordDecl p n telescope fields
   DefEnum p _ _ -> throwError [UnimplementedFeature p "Compiling enums to Rocq"]
 
+withTypeMode :: (MonadQLLRocqCompile m) => TypeMode -> m a -> m a
+withTypeMode mode = local (\env -> env {typeMode = mode})
+
 -- | Compile an abstract declaration (@\@network@, @\@parameter@, @\@dataset@)
 -- as a Rocq @Parameter@ in 'RawTensorType' mode so network types match @app@.
 compilePostulate :: (MonadQLLRocqCompile m) => Identifier -> Type DecidabilityBuiltin -> m Code
-compilePostulate _ident _t = developerError "TODO: implement compilePostulate"
+compilePostulate ident t = do
+  let name = compileIdentifier ident
+  typ <- withTypeMode RawTensorType (compileExpr t)
+  return $ "Parameter" <+> name <+> ":" <+> align typ <> "."
 
 -- | Compile a function or type synonym declaration. Dispatches to
 -- 'RawTensorType' mode for declarations in 'rawFunctionIds'/'rawValueIds'
@@ -399,8 +405,18 @@ compileFunctionDecl ::
   Type DecidabilityBuiltin ->
   Expr DecidabilityBuiltin ->
   m Code
-compileFunctionDecl _ident _binderCount _t _e =
-  developerError "TODO: implement compileFunctionDecl"
+compileFunctionDecl ident binderCount t e = do
+  DeclClassification {..} <- asks declClassification
+  let mode =
+        if Set.member ident rawFunctionIds || Set.member ident rawValueIds
+          then RawTensorType
+          else QLLTermType
+  withTypeMode mode $ do
+    let (binders, body) = extractDeclBinders binderCount t e
+    binders' <- compileTopLevelBinders binders
+    (_, cbody) <- compileBinders binders (compileExpr body)
+    defType <- resolveReturnType binders' t
+    return $ compileFunDef (compileIdentifier ident) defType binders' cbody
 
 -- | Compile a non-parameterised record declaration to a Rocq @Record@.
 compileRecordDecl ::
