@@ -461,8 +461,17 @@ extractDeclBinders binderCount typ expr
 -- | Compile a @\@property@ declaration to a @formula@ definition
 -- (@Definition <name> : @formula R := <body>.@).
 compileProperty :: (MonadQLLRocqCompile m) => QLLRocqOptions -> Identifier -> Expr DecidabilityBuiltin -> m Code
-compileProperty _opts _ident _expr =
-  developerError "TODO: implement compileProperty"
+compileProperty opts ident expr = do
+  let propertyName = compileIdentifier ident
+  propertyBody <- compileExpr expr
+  let deps = Set.fromList [VehicleImport VehicleQLL, MathcompImport Reals]
+  case verificationCache opts of
+    Nothing ->
+      return $
+        annotate (deps, Nothing) $
+          "Definition" <+> propertyName <+> ": @formula R :=" <+> propertyBody <> "."
+    Just _ ->
+      throwError [UnimplementedFeature (provenanceOf expr) "Compiling cached verification proofs to QLLRocq"]
 
 -- | Compile top-level explicit binders for a @Definition@.
 compileTopLevelBinders :: (MonadQLLRocqCompile m) => [Binder DecidabilityBuiltin] -> m [Code]
