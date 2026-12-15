@@ -24,7 +24,7 @@ import Data.Text.Internal.Read qualified as Text.Read
 import Data.Version (makeVersion)
 import GHC.Real (denominator, numerator)
 import Prettyprinter hiding (hcat, hsep, vcat, vsep)
-import Vehicle.Backend.ITP.Core (FiniteQuantifierArgs)
+import Vehicle.Backend.ITP.Core (FiniteQuantifierArgs, builtinAppArgs)
 import Vehicle.Backend.Prelude
 import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
@@ -636,7 +636,23 @@ compileExpr expr = do
 -- 'compileBuiltin'; applications of 'rawFunctionIds' in 'QLLTermType' mode
 -- emit @app f arg@; all other applications use 'compileApplication'.
 compileApp :: (MonadQLLRocqCompile m) => Expr DecidabilityBuiltin -> NonEmpty (Arg DecidabilityBuiltin) -> m Code
-compileApp _fun _args = developerError "TODO: implement compileApp"
+compileApp fun args = case fun of
+  Builtin p b -> do
+    let userArgs = builtinAppArgs b args
+    compileBuiltin p b userArgs
+  FreeVar _ ident -> do
+    DeclClassification {..} <- asks declClassification
+    mode <- asks typeMode
+    let userArgs = NonEmpty.filter (not . wasInsertedByCompiler) args
+    if mode == QLLTermType && Set.member ident rawFunctionIds
+      then compileApplication [VehicleImport VehicleQLL, Open QLLScope] (annotateConstant [] "app") (explicit fun : userArgs)
+      else do
+        cFun <- compileExpr fun
+        compileApplication [] cFun userArgs
+  _ -> do
+    let userArgs = NonEmpty.filter (not . wasInsertedByCompiler) args
+    cFun <- compileExpr fun
+    compileApplication [] cFun userArgs
 
 -- | Check whether an expression evaluates purely to a raw mathcomp tensor
 -- (referencing 'rawValueIds') so it can be compiled in 'RawTensorType' mode
