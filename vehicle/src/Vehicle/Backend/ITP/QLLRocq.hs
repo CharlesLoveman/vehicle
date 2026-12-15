@@ -13,7 +13,8 @@ import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.Reader (MonadReader, asks, local, runReaderT)
 import Data.Bifunctor (Bifunctor (..))
 import Data.Foldable (fold)
-import Data.List.NonEmpty (NonEmpty)
+import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (catMaybes)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -387,6 +388,21 @@ compileDecl opts = \case
 withTypeMode :: (MonadQLLRocqCompile m) => TypeMode -> m a -> m a
 withTypeMode mode = local (\env -> env {typeMode = mode})
 
+withRocqBinder :: (MonadQLLRocqCompile m) => Binder DecidabilityBuiltin -> m a -> m a
+withRocqBinder binder =
+  addNameToContext binder
+    . local
+      ( \env ->
+          env
+            { quantifiedVars =
+                Set.delete
+                  (getBinderName binder)
+                  ( quantifiedVars
+                      env
+                  )
+            }
+      )
+
 -- | Compile an abstract declaration (@\@network@, @\@parameter@, @\@dataset@)
 -- as a Rocq @Parameter@ in 'RawTensorType' mode so network types match @app@.
 compilePostulate :: (MonadQLLRocqCompile m) => Identifier -> Type DecidabilityBuiltin -> m Code
@@ -478,7 +494,7 @@ compileTopLevelBinders :: (MonadQLLRocqCompile m) => [Binder DecidabilityBuiltin
 compileTopLevelBinders [] = return []
 compileTopLevelBinders (b : bs) = do
   b' <- compileTopLevelBinder b
-  addNameToContext b $ case b' of
+  withRocqBinder b $ case b' of
     Nothing -> compileTopLevelBinders bs
     Just bc -> do
       bsc <- compileTopLevelBinders bs
@@ -497,7 +513,7 @@ compileTopLevelBinder binder
 compileBinders :: (MonadQLLRocqCompile m) => [Binder DecidabilityBuiltin] -> m Code -> m ([Code], Code)
 compileBinders [] c = ([],) <$> c
 compileBinders (b : bs) c = do
-  (cbs, cc) <- addNameToContext b $ compileBinders bs c
+  (cbs, cc) <- withRocqBinder b $ compileBinders bs c
   cb <- compileBinder b
   return (cb : cbs, cc)
 
@@ -523,7 +539,7 @@ binderBrackets _topLevel Instance {} = braces . braces
 
 -- | Resolve the return type of a definition after stripping its leading binders.
 resolveReturnType :: (MonadQLLRocqCompile m) => [Code] -> Expr DecidabilityBuiltin -> m Code
-resolveReturnType (_ : bs) (Pi _ binder r) = addNameToContext binder $ resolveReturnType bs r
+resolveReturnType (_ : bs) (Pi _ binder r) = withRocqBinder binder $ resolveReturnType bs r
 resolveReturnType _ e = compileExpr e
 
 -- | Compile a record field assignment @field := value@.
@@ -570,7 +586,51 @@ compileType (UniverseLevel l)
 -- variables as @"name"%:V@, lifts scalar raw tensor references via @t.[::]%:C@,
 -- and dispatches applications and builtins.
 compileExpr :: (MonadQLLRocqCompile m) => Expr DecidabilityBuiltin -> m Code
-compileExpr _expr = developerError "TODO: implement compileExpr"
+compileExpr expr = do
+  logEntry expr
+  DeclClassification {..} <- asks declClassification
+  mode <- asks typeMode
+  result <- case expr of
+    Universe p l
+      | l == 0 -> return $ compileType l
+      | otherwise -> throwError [UnimplementedFeature p "Compiling higher-level universes to QLLRocq"]
+    FreeVar _ n ->
+      if mode == QLLTermType && Set.member n rawValueIds
+        then
+          return $
+            annotateConstant
+              [VehicleImport VehicleQLL, VehicleImport VehicleUtils, Open QLLScope]
+              (parens (pretty (nameOf n) <> ".[::]") <> "%:C")
+        else return $ annotateConstant [] (pretty (nameOf n))
+    BoundVar p ix -> do
+      n <- ixToProperName p ix
+      qVars <- asks quantifiedVars
+      if mode == QLLTermType && Set.member n qVars
+        then
+          return $
+            annotateConstant
+              [VehicleImport VehicleQLL, RequireImport StdlibString, Open StringScope, Open QLLScope]
+              (dquotes (pretty n) <> "%:V")
+        else return $ annotateConstant [] (pretty n)
+    Pi _ binder result -> case binderNamingForm binder of
+      OnlyType -> compileFunctionType [argFromBinder binder (typeOf binder), explicit result]
+      _ -> do
+        let (binders, body) = foldPiBinders binder result
+        compileTypeLevelQuantifier Forall (binder :| binders) body
+    Let _ bound binder body -> do
+      cBoundExpr <- compileLetBinder (binder, bound)
+      cBody <- withRocqBinder binder $ compileExpr body
+      return $ annotate (mempty, Just 200) ("let" <+> cBoundExpr <+> "in" <+> cBody)
+    Lam _ binder body -> compileLam binder body
+    Builtin p b -> compileBuiltin p b []
+    App fun args -> compileApp fun args
+    Record _p _i fs -> do
+      fs' <- traverse compileRecordField fs
+      return $ annotateConstant [] $ encloseSep (lbrace <> "|" <> space) (space <> "|" <> rbrace) (semi <> space) fs'
+    RecordProj _p _t r field ->
+      compileNotationAndArgs [] NotAssociative Nothing ("$0.(" <> nameOf field <> ")") (Just $ nameOf field) [explicit r]
+  logExit result
+  return result
 
 -- | Compile an application node. Applications of builtins dispatch to
 -- 'compileBuiltin'; applications of 'rawFunctionIds' in 'QLLTermType' mode
@@ -621,6 +681,20 @@ compileTensorQuantifier _p _q _args = developerError "TODO: implement compileTen
 -- both concrete and symbolic @n@ in any polarity.
 compileIndexQuantifier :: (MonadQLLRocqCompile m) => Provenance -> Quantifier -> FiniteQuantifierArgs -> m Code
 compileIndexQuantifier _p _q _finiteArgs = developerError "TODO: implement compileIndexQuantifier"
+
+-- | Compile a Rocq type-level quantifier (@forall@ / @exists@).
+compileTypeLevelQuantifier ::
+  (MonadQLLRocqCompile m) =>
+  Quantifier ->
+  NonEmpty (Binder DecidabilityBuiltin) ->
+  Expr DecidabilityBuiltin ->
+  m Code
+compileTypeLevelQuantifier q binders body = do
+  (cBinders, cBody) <- compileBinders (NonEmpty.toList binders) (compileExpr body)
+  quant <- case q of
+    Forall -> return "forall"
+    Exists -> return "exists"
+  return $ annotate (mempty, Just 200) (quant <+> hsep cBinders <> "," <+> cBody)
 
 -- | Compile a function type @A -> B@.
 compileFunctionType :: (MonadQLLRocqCompile m) => [Arg DecidabilityBuiltin] -> m Code
