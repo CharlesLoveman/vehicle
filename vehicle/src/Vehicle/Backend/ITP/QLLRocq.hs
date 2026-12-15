@@ -8,24 +8,41 @@ module Vehicle.Backend.ITP.QLLRocq
   )
 where
 
+import Control.Monad.Except (MonadError (..))
 import Control.Monad.IO.Class (MonadIO (..))
-import Control.Monad.Reader (MonadReader)
+import Control.Monad.Reader (MonadReader, runReaderT)
+import Data.Bifunctor (Bifunctor (..))
+import Data.Foldable (fold)
 import Data.List.NonEmpty (NonEmpty)
+import Data.Maybe (catMaybes)
 import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as Text
+import Data.Text.Internal.Read qualified as Text.Read
 import Data.Version (makeVersion)
+import GHC.Real (denominator, numerator)
 import Prettyprinter hiding (hcat, hsep, vcat, vsep)
 import Vehicle.Backend.ITP.Core (FiniteQuantifierArgs)
 import Vehicle.Backend.Prelude
 import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
+import Vehicle.Compile.Print
 import Vehicle.Compile.Sugar.Binders
 import Vehicle.Data.AST.Expr.Scoped ()
 import Vehicle.Data.Builtin.Core
 import Vehicle.Data.Builtin.Decidability
-import Vehicle.Data.Real (ExtendedRational)
-import Vehicle.Data.Tensor (Tensor)
-import Vehicle.Data.Universe (UniverseLevel)
+import Vehicle.Data.Builtin.Interface (Accessor (..))
+import Vehicle.Data.Code.Interface (IsArgs (..), VectorLitArgs (..), pattern ICons, pattern INatLiteral, pattern INil)
+import Vehicle.Data.Real (ExtendedRational (..))
+import Vehicle.Data.Tensor
+  ( Tensor (..),
+    TensorShape,
+    foldMapTensor,
+    shapeOf,
+    toList,
+  )
+import Vehicle.Data.Universe (UniverseLevel (..))
 import Vehicle.Data.Variable.Bound.Context.Name
 
 --------------------------------------------------------------------------------
@@ -50,8 +67,32 @@ currentPhase = "compilation to QLLRocq"
 -- 'MonadQLLRocqCompile', collects 'Dependency' annotations, and assembles
 -- imports, preamble, and compiled declarations.
 compileProgToQLLRocq :: (MonadBackend m) => Prog DecidabilityBuiltin -> QLLRocqOptions -> m (Doc a)
-compileProgToQLLRocq _prog _options =
-  developerError "TODO: implement compileProgToQLLRocq"
+compileProgToQLLRocq prog options =
+  logCompilerSection2 MinDetail currentPhase $ do
+    let initialEnv = QLLCompileEnv (classifyDecls prog) mempty QLLTermType
+    programDoc <- flip runReaderT initialEnv $ runFreshNameBoundContextT $ compileProg options prog
+    let programStream = layoutPretty defaultLayoutOptions programDoc
+    -- Collects dependencies by first discarding precedence info and then
+    -- folding using Set Monoid
+    let programDependencies = fold (reAnnotateS fst programStream)
+    -- If using constructive reals, add the required import
+    let programDependencies' =
+          if constructiveReals options
+            then
+              Set.insert (MathcompImport Rstruct) $
+                Set.insert (RequireImport ConstructiveReals) programDependencies
+            else programDependencies
+
+    let rocqProgram =
+          unAnnotate
+            ( (vsep2 :: [Code] -> Code)
+                [ importStatements programDependencies',
+                  preamble programDependencies',
+                  programDoc
+                ]
+            )
+
+    return rocqProgram
 
 -- | Write the compiled QLLRocq document to a file (or stdout) with the
 -- standard Vehicle auto-generated file header.
@@ -75,13 +116,16 @@ qllRocqOutputFormat =
 --------------------------------------------------------------------------------
 -- Debug functions
 
--- | Log entry into 'compileExpr' at 'MaxDetail' and increment call depth.
 logEntry :: (MonadQLLRocqCompile m) => Expr DecidabilityBuiltin -> m ()
-logEntry _e = developerError "TODO: implement logEntry"
+logEntry e = do
+  incrCallDepth
+  ctx <- getNameContext
+  logDebug MaxDetail $ "compile-entry" <+> prettyExternal (WithContext e ctx)
 
--- | Log exit from 'compileExpr' at 'MaxDetail' and decrement call depth.
 logExit :: (MonadQLLRocqCompile m) => Code -> m ()
-logExit _e = developerError "TODO: implement logExit"
+logExit e = do
+  logDebug MaxDetail $ "compile-exit " <+> e
+  decrCallDepth
 
 --------------------------------------------------------------------------------
 -- Modules and Dependencies
@@ -155,14 +199,16 @@ instance Pretty Scope where
     StringScope -> "string_scope"
     QLLScope -> "qll_scope"
 
--- | Render deduplicated Rocq import and scope-opening statements.
 importStatements :: Set Dependency -> Code
-importStatements _deps = developerError "TODO: implement importStatements"
+importStatements deps = vsep $ map pretty (Set.toList deps)
 
--- | Emit Rocq preamble declarations (@Parameter R : realType.@ or constructive
--- reals notation).
 preamble :: Set Dependency -> Code
-preamble _deps = developerError "TODO: implement preamble"
+preamble deps
+  | Set.member (RequireImport ConstructiveReals) deps =
+      "Notation" <+> "R" <+> ":=" <+> align "Rdefinitions.R" <> "."
+  | Set.member (MathcompImport Reals) deps =
+      "Parameter" <+> "R" <+> ":" <+> align "realType" <> "."
+  | otherwise = ""
 
 --------------------------------------------------------------------------------
 -- Compilation Context & Monad Stack
@@ -219,17 +265,24 @@ data Associativity
 
 type Code = Doc (Set Dependency, Maybe Precedence)
 
--- | Extract the precedence annotation from a compiled 'Code' fragment.
 getPrecedence :: Code -> Maybe Precedence
-getPrecedence _e = developerError "TODO: implement getPrecedence"
+getPrecedence e = maybe (developerError $ "missing annotation for" <+> e) snd (docAnn e)
 
--- | Annotate an atomic/constant 'Code' fragment with dependencies and no precedence.
 annotateConstant :: [Dependency] -> Code -> Code
-annotateConstant _deps _doc = developerError "TODO: implement annotateConstant"
+annotateConstant dependencies = annotate (Set.fromList dependencies, Nothing)
 
 -- | Compile standard Rocq function application @f a1 a2 ...@ with bracketing.
 compileApplication :: (MonadQLLRocqCompile m) => [Dependency] -> Code -> [Arg DecidabilityBuiltin] -> m Code
-compileApplication _deps _fun _args = developerError "TODO: implement compileApplication"
+compileApplication dependencies fun args = do
+  (precedence, annDoc) <-
+    if null args
+      then return (getPrecedence fun, fun)
+      else do
+        compiledArgs <- traverseArgs compileExpr args
+        bracketedArgs <- bracketArgs (replicate (length compiledArgs) functionApplicationPrecedence) compiledArgs
+        return (functionApplicationPrecedence, hsep (fun : bracketedArgs))
+
+  return $ annotate (Set.fromList dependencies, precedence) annDoc
 
 -- | Compile a Rocq notation template (e.g. @"$0 + $1"@, @"$0 ∧[ p ] $1"@) with
 -- precedence- and associativity-aware argument bracketing.
@@ -242,31 +295,94 @@ compileNotationAndArgs ::
   Maybe Text ->
   [Arg DecidabilityBuiltin] ->
   m Code
-compileNotationAndArgs _deps _assoc _prec _op _mFn _args =
-  developerError "TODO: implement compileNotationAndArgs"
+compileNotationAndArgs dependencies associativity precedence op mFn args
+  | not (all isExplicit args) = fallback
+  | otherwise = do
+      compiledArgs <- traverseArgs compileExpr args
+      bracketedArgs <- bracketArgs (operandLevels associativity precedence (length compiledArgs)) compiledArgs
+      let doc = insertNotationArgs op bracketedArgs
+      maybe fallback (return . annotate (Set.fromList dependencies, precedence)) doc
+  where
+    fallback = case mFn of
+      Just fn -> compileApplication dependencies (pretty fn) args
+      Nothing ->
+        developerError $
+          "Failed to process notation:"
+            <+> pretty op
+            <+> "with"
+            <+> pretty (length args)
+            <+> "arguments"
 
--- | Substitute @$0 .. $9@ placeholders in a Rocq notation template.
+-- | Inserts arguments to Rocq-style notation
+-- e.g. insertNotationArgs "'T[$2]_($1)'" [nil, R] = Just "'T[R]_(nil)'"
+-- supports placeholders $0 .. $9, 10 arguments
 insertNotationArgs :: Text -> [Code] -> Maybe Code
-insertNotationArgs _rawOp _as = developerError "TODO: implement insertNotationArgs"
+insertNotationArgs rawOp as = concatWith (<>) <$> go rawOp
+  where
+    go :: Text -> Maybe [Code]
+    go opText = case Text.break (== '$') opText of
+      (_, t) | Text.null t -> Just [pretty opText]
+      (prefix, t) -> do
+        (_, t') <- Text.uncons t
+        (nText, maybeSuffix) <- Text.uncons t'
+        let n = Text.Read.digitToInt nText
+        arg <- atMaybe as n
+        suffix <- go maybeSuffix
+        return $ pretty prefix : arg : suffix
 
--- | Compute parent precedence levels for each operand given associativity.
+    atMaybe :: [a] -> Int -> Maybe a
+    atMaybe [] _ = Nothing
+    atMaybe (x : _) 0 = Just x
+    atMaybe (_ : xs) n = atMaybe xs (n - 1)
+
 operandLevels :: Associativity -> Maybe Precedence -> Int -> [Maybe Precedence]
-operandLevels _assoc _prec _numArgs = developerError "TODO: implement operandLevels"
+operandLevels associativity precedence numArgs =
+  [if onAssociativeSide index then fmap (+ 1) precedence else precedence | index <- [0 .. numArgs - 1]]
+  where
+    onAssociativeSide index = case associativity of
+      LeftAssociative -> index == 0
+      RightAssociative -> index == numArgs - 1
+      NotAssociative -> False
 
--- | Parenthesize arguments whose precedence requires bracketing under the parent operator.
 bracketArgs :: (MonadQLLRocqCompile m) => [Maybe Precedence] -> [GenericArg Code] -> m [Code]
-bracketArgs _argLevels _args = developerError "TODO: implement bracketArgs"
+bracketArgs argLevels args = traverse bracketArg (zip argLevels args)
+  where
+    bracketArg :: (MonadQLLRocqCompile m) => (Maybe Precedence, GenericArg Code) -> m Code
+    bracketArg (maybeParentPrecedence, arg) = do
+      let body = argExpr arg
+      return $ case visibilityOf arg of
+        Instance {} -> annotate (mempty, Nothing) $ braces (braces body)
+        Implicit {} -> annotate (mempty, Nothing) $ braces body
+        Explicit {} -> case (getPrecedence body, maybeParentPrecedence) of
+          (Just argPrecedence, Just parentPrecedence)
+            | argPrecedence >= parentPrecedence -> annotate (mempty, Nothing) $ parens body
+            | otherwise -> body
+          _ -> body
 
 --------------------------------------------------------------------------------
 -- Program & Declaration Compilation
 
 -- | Compile all declarations in a Vehicle program.
 compileProg :: (MonadQLLRocqCompile m) => QLLRocqOptions -> Prog DecidabilityBuiltin -> m Code
-compileProg _opts _prog = developerError "TODO: implement compileProg"
+compileProg opts (Main ds) = do
+  decls <- catMaybes <$> traverse (compileDecl opts) ds
+  return $ vsep2 decls
 
 -- | Compile a single top-level Vehicle declaration.
 compileDecl :: (MonadQLLRocqCompile m) => QLLRocqOptions -> Decl DecidabilityBuiltin -> m (Maybe Code)
-compileDecl _opts _decl = developerError "TODO: implement compileDecl"
+compileDecl opts = \case
+  DefAbstract _ n _ t ->
+    Just <$> compilePostulate n t
+  DefFunction p n funSort t e -> case funSort of
+    TypeDecl binderCount -> Just <$> compileFunctionDecl n binderCount t e
+    FunctionDecl binderCount Nothing -> Just <$> compileFunctionDecl n binderCount t e
+    FunctionDecl _ (Just AnnProperty) -> Just <$> compileProperty opts n e
+    FunctionDecl _ (Just AnnInstance {}) -> throwError [UnimplementedFeature p "Compiling instances to Rocq"]
+    ProjectionDecl {} -> return Nothing
+    EnumConstructorDecl -> throwError [UnimplementedFeature p "Compiling enums to Rocq"]
+  DefRecord p n _ telescope fields _supports ->
+    Just <$> compileRecordDecl p n telescope fields
+  DefEnum p _ _ -> throwError [UnimplementedFeature p "Compiling enums to Rocq"]
 
 -- | Compile an abstract declaration (@\@network@, @\@parameter@, @\@dataset@)
 -- as a Rocq @Parameter@ in 'RawTensorType' mode so network types match @app@.
@@ -294,8 +410,21 @@ compileRecordDecl ::
   Telescope DecidabilityBuiltin ->
   RecordFields DecidabilityBuiltin ->
   m Code
-compileRecordDecl _p _ident _telescope _fields =
-  developerError "TODO: implement compileRecordDecl"
+compileRecordDecl p ident telescope fields = do
+  t' <-
+    if null telescope
+      then return (compileType 0)
+      else throwError [UnimplementedFeature p "Compiling parameterised records to QLLRocq"]
+  fs' <- traverseRecordFields compileExpr fields
+  return $
+    "Record"
+      <+> compileIdentifier ident
+      <+> ":"
+      <+> t'
+      <+> ":="
+      <> line
+      <> indent 2 (encloseSep (lbrace <> space) (line <> rbrace) (semi <> space) $ fmap (\(field, fieldType) -> pretty field <+> ":" <+> fieldType) fs')
+      <> "."
 
 -- | Extract leading LHS binders paired with their Pi-type annotations.
 extractDeclBinders ::
@@ -303,8 +432,15 @@ extractDeclBinders ::
   Type DecidabilityBuiltin ->
   Expr DecidabilityBuiltin ->
   ([Binder DecidabilityBuiltin], Expr DecidabilityBuiltin)
-extractDeclBinders _binderCount _typ _expr =
-  developerError "TODO: implement extractDeclBinders"
+extractDeclBinders binderCount typ expr
+  | binderCount == 0 = ([], expr)
+  | otherwise = case (typ, expr) of
+      (Pi _ piBinder piBody, Lam _ lamBinder lamBody) -> do
+        -- We want the name from the lambda binder and the type from the
+        -- pi binder as this is usually what the user will write.
+        let compositeBinder = replaceBinderType (typeOf piBinder) lamBinder
+        first (compositeBinder :) (extractDeclBinders (binderCount - 1) piBody lamBody)
+      (_, _) -> ([], expr)
 
 -- | Compile a @\@property@ declaration to a @formula@ definition
 -- (@Definition <name> : @formula R := <body>.@).
@@ -314,47 +450,93 @@ compileProperty _opts _ident _expr =
 
 -- | Compile top-level explicit binders for a @Definition@.
 compileTopLevelBinders :: (MonadQLLRocqCompile m) => [Binder DecidabilityBuiltin] -> m [Code]
-compileTopLevelBinders _binders = developerError "TODO: implement compileTopLevelBinders"
+compileTopLevelBinders [] = return []
+compileTopLevelBinders (b : bs) = do
+  b' <- compileTopLevelBinder b
+  addNameToContext b $ case b' of
+    Nothing -> compileTopLevelBinders bs
+    Just bc -> do
+      bsc <- compileTopLevelBinders bs
+      return $ bc : bsc
 
 -- | Compile a single top-level explicit binder @(name : type)@.
 compileTopLevelBinder :: (MonadQLLRocqCompile m) => Binder DecidabilityBuiltin -> m (Maybe Code)
-compileTopLevelBinder _binder = developerError "TODO: implement compileTopLevelBinder"
+compileTopLevelBinder binder
+  | visibilityOf binder /= Explicit = pure Nothing
+  | otherwise = do
+      let binderName = pretty (getBinderName binder)
+      binderType <- compileExpr (typeOf binder)
+      pure . Just . parens $ binderName <+> ":" <+> binderType
 
 -- | Compile a list of binders in scope of a body computation.
 compileBinders :: (MonadQLLRocqCompile m) => [Binder DecidabilityBuiltin] -> m Code -> m ([Code], Code)
-compileBinders _binders _body = developerError "TODO: implement compileBinders"
+compileBinders [] c = ([],) <$> c
+compileBinders (b : bs) c = do
+  (cbs, cc) <- addNameToContext b $ compileBinders bs c
+  cb <- compileBinder b
+  return (cb : cbs, cc)
 
 -- | Compile a single binder with visibility brackets.
 compileBinder :: (MonadQLLRocqCompile m) => Binder DecidabilityBuiltin -> m Code
-compileBinder _binder = developerError "TODO: implement compileBinder"
+compileBinder binder = do
+  binderType <- compileExpr (typeOf binder)
+  (binderDoc, noExplicitBrackets) <- case binderNamingForm binder of
+    OnlyName name _ -> return (pretty name, True)
+    OnlyType -> return (binderType, True)
+    NameAndType name _ -> do
+      let annName = annotate (Set.empty, Nothing) (pretty name <+> ":" <+> binderType)
+      return (annName, False)
+
+  return $ binderBrackets noExplicitBrackets (visibilityOf binder) binderDoc
 
 -- | Wrap a compiled binder in visibility-appropriate brackets.
 binderBrackets :: Bool -> Visibility -> Code -> Code
-binderBrackets _noExplicitBrackets _vis _doc = developerError "TODO: implement binderBrackets"
+binderBrackets True Explicit {} = id
+binderBrackets False Explicit {} = parens
+binderBrackets _topLevel Implicit {} = braces
+binderBrackets _topLevel Instance {} = braces . braces
 
 -- | Resolve the return type of a definition after stripping its leading binders.
 resolveReturnType :: (MonadQLLRocqCompile m) => [Code] -> Expr DecidabilityBuiltin -> m Code
-resolveReturnType _binders _typ = developerError "TODO: implement resolveReturnType"
+resolveReturnType (_ : bs) (Pi _ binder r) = addNameToContext binder $ resolveReturnType bs r
+resolveReturnType _ e = compileExpr e
 
 -- | Compile a record field assignment @field := value@.
 compileRecordField :: (MonadQLLRocqCompile m) => GenericRecordField (Expr DecidabilityBuiltin) -> m Code
-compileRecordField _field = developerError "TODO: implement compileRecordField"
+compileRecordField (field, fieldValue) = do
+  fieldValue' <- compileExpr fieldValue
+  return $ pretty field <+> ":=" <+> fieldValue'
 
 -- | Format a Rocq @Definition@ header and body.
 compileFunDef :: Code -> Code -> [Code] -> Code -> Code
-compileFunDef _name _t _bindings _e = developerError "TODO: implement compileFunDef"
+compileFunDef name t bindings e =
+  "Definition"
+    <+> name
+    <+> (if null bindings then mempty else hsep bindings <> " ")
+    <> ":"
+    <+> align t
+    <+> ":="
+    <+> e
+    <> "."
 
 -- | Compile a @let@ binder @name := expr@.
 compileLetBinder :: (MonadQLLRocqCompile m) => LetBinder (Expr DecidabilityBuiltin) -> m Code
-compileLetBinder _letBinder = developerError "TODO: implement compileLetBinder"
+compileLetBinder (binder, expr) = do
+  let binderName = pretty (getBinderName binder)
+  cExpr <- compileExpr expr
+  return $ binderName <+> ":=" <+> cExpr
 
 -- | Render a Vehicle 'Identifier' as a Rocq identifier.
 compileIdentifier :: Identifier -> Code
-compileIdentifier _ident = developerError "TODO: implement compileIdentifier"
+compileIdentifier ident = pretty (nameOf ident :: Name)
 
 -- | Compile universe level 0 to @Type@.
 compileType :: UniverseLevel -> Code
-compileType _level = developerError "TODO: implement compileType"
+compileType (UniverseLevel l)
+  | l == 0 = "Type"
+  | otherwise =
+      developerError
+        "compilation of higher-level universes to QLLRocq unsupported"
 
 --------------------------------------------------------------------------------
 -- Expression, Term & Builtin Compilation
@@ -417,11 +599,14 @@ compileIndexQuantifier _p _q _finiteArgs = developerError "TODO: implement compi
 
 -- | Compile a function type @A -> B@.
 compileFunctionType :: (MonadQLLRocqCompile m) => [Arg DecidabilityBuiltin] -> m Code
-compileFunctionType _args = developerError "TODO: implement compileFunctionType"
+compileFunctionType = compileNotationAndArgs [MathcompImport Boot] RightAssociative (Just 99) "$0 -> $1" (Just "implies")
 
 -- | Compile a lambda abstraction @fun x => body@.
 compileLam :: (MonadQLLRocqCompile m) => Binder DecidabilityBuiltin -> Expr DecidabilityBuiltin -> m Code
-compileLam _binder _expr = developerError "TODO: implement compileLam"
+compileLam binder expr = do
+  let (binders, body) = foldLamBinders binder expr
+  (cBinders, cBody) <- compileBinders (binder : binders) (compileExpr body)
+  return $ annotate (mempty, Just 200) ("fun" <+> hsep cBinders <+> "=>" <+> cBody)
 
 -- | Compile a @Tensor@ type according to 'typeMode':
 -- 'RawTensorType' -> @'sT[R]@ / @'nT[R]_[d1, .., dk]@;
@@ -431,7 +616,18 @@ compileTensorType _args = developerError "TODO: implement compileTensorType"
 
 -- | Walk a @Nat@ @Cons@/@Nil@ dimension list expression and compile each element.
 compileDimList :: (MonadQLLRocqCompile m) => Expr DecidabilityBuiltin -> m [Code]
-compileDimList _expr = developerError "TODO: implement compileDimList"
+compileDimList = go []
+  where
+    go :: (MonadQLLRocqCompile m) => [Code] -> Expr DecidabilityBuiltin -> m [Code]
+    go acc = \case
+      INil _ -> return (reverse acc)
+      ICons _ x xs -> do
+        x' <- compileDimElem x
+        go (x' : acc) xs
+      _ -> developerError "compileDimList: dimension list is not a Cons/Nil chain"
+    compileDimElem :: (MonadQLLRocqCompile m) => Expr DecidabilityBuiltin -> m Code
+    compileDimElem (INatLiteral n) = return $ pretty n
+    compileDimElem e = compileExpr e
 
 -- | Compile a rational tensor literal: scalar literals become @(r : R)%:C@ in
 -- 'QLLTermType' mode (rejecting non-scalar literals); in 'RawTensorType' mode
@@ -441,28 +637,53 @@ compileRatTensorLiteral _p _t = developerError "TODO: implement compileRatTensor
 
 -- | Compile a raw mathcomp tensor literal (@const_t@, @ntensor_of_tuple@, @nstack_tuple@).
 compileTensorLiteral :: (a -> Code) -> Tensor a -> Code
-compileTensorLiteral _compileElem _t = developerError "TODO: implement compileTensorLiteral"
+compileTensorLiteral compileElement t = annotate ([MathcompImport Algebra, Open RingScope], functionApplicationPrecedence) $ case (shapeOf t, toList t) of
+  ([], [x]) -> "const_t" <+> compileElement x
+  _ -> foldMapTensor compileElement toTensor t
+  where
+    toTensor :: TensorShape -> [Code] -> Code
+    toTensor shape values = case shape of
+      [] -> "ntensor_of_tuple (x := " <> pretty (length values) <> "%:posnat) [tuple of" <+> concatWith (surround " :: ") values <> " :: [::]]"
+      _ -> "nstack_tuple (x := " <> pretty (length values) <> "%:posnat) [tuple of" <+> concatWith (surround " :: ") values <> " :: [::]]"
 
 -- | Compile a rational literal to @(num / denom : R)@.
 compileRealLiteral :: ExtendedRational -> Code
-compileRealLiteral _r = developerError "TODO: implement compileRealLiteral"
+compileRealLiteral = \case
+  Finite r -> do
+    let num = pretty $ numerator r
+    let denom = pretty $ denominator r
+    let rat = (if denominator r == 1 then num else num <+> "/" <+> denom) <+> ":" <+> "R"
+    parens $ annotate ([MathcompImport Reals, MathcompImport Algebra, Open RingScope], Nothing) rat
+  _ -> developerError "Compiling infinite values to QLLRocq not supported"
 
 -- | Compile an index literal @i@.
 compileIndexLiteral :: Int -> Code
-compileIndexLiteral _i = developerError "TODO: implement compileIndexLiteral"
+compileIndexLiteral i =
+  annotateConstant
+    [ MathcompImport Algebra,
+      MathcompImport Boot,
+      Open RingScope
+    ]
+    (pretty i)
 
 -- | Compile a natural number literal @i%N@.
 compileNatLiteral :: Int -> Code
-compileNatLiteral _i = developerError "TODO: implement compileNatLiteral"
+compileNatLiteral i = annotateConstant [MathcompImport Boot] $ pretty i <> "%N"
 
 -- | Compile a raw mathcomp @StackTensor@ via @nstack_tuple@.
 compileStack :: (MonadQLLRocqCompile m) => [Arg DecidabilityBuiltin] -> m Code
-compileStack _args = developerError "TODO: implement compileStack"
+compileStack args = do
+  vecExpr <- toVec args
+  return $ annotate ([MathcompImport Algebra], functionApplicationPrecedence) $ "nstack_tuple (x := " <> pretty (length args) <> "%:posnat)" <+> vecExpr
 
 -- | Compile a @VectorLiteral@ via 'toVec'.
 compileVecLiteral :: (MonadQLLRocqCompile m) => [Arg DecidabilityBuiltin] -> m Code
-compileVecLiteral _xs = developerError "TODO: implement compileVecLiteral"
+compileVecLiteral xs = case getExpr accessSpine xs of
+  Just (VectorLitArgs _t _d ds) -> toVec (fmap explicit ds)
+  Nothing -> developerError "Malformed type-checked vector literal"
 
 -- | Compile elements into a mathcomp @[tuple ...]@ literal.
 toVec :: (MonadQLLRocqCompile m) => [Arg DecidabilityBuiltin] -> m Code
-toVec _xs = developerError "TODO: implement toVec"
+toVec xs = do
+  let text = layoutAsText $ "[tuple" <+> concatWith (surround "; ") ["$" <> pretty x | x <- [0 .. length xs - 1]] <> "]"
+  compileNotationAndArgs [MathcompImport Boot, Open FormScope] NotAssociative Nothing text Nothing xs

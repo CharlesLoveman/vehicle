@@ -32,6 +32,7 @@ import Vehicle.Backend.Solver
 import Vehicle.Compile.Dependency (ProgramRoots)
 import Vehicle.Compile.Erase.Enums (eraseEnums)
 import Vehicle.Compile.Erase.Records (eraseTensorRecords)
+import Vehicle.Compile.Erase.TypeSynonyms (eraseTypeSynonyms)
 import Vehicle.Compile.Error
 import Vehicle.Compile.ExpandResources (ExpandedResourcesResult (..), expandResources, resourceErrors)
 import Vehicle.Compile.FunctionaliseResources (functionaliseResources)
@@ -180,8 +181,12 @@ compileToITP roots ITPOptions {..} typedProg = do
 
   checkNoCaseExpressions itp expandedProg
 
+  progForDec <- case itp of
+    QLLRocq -> eraseTypeSynonyms expandedProg
+    _ -> return expandedProg
+
   -- Analyse the program to find out which `Bool`s are decidable and which aren't.
-  decProg <- decidabilityTypeCheck roots expandedProg
+  decProg <- decidabilityTypeCheck roots progForDec
 
   -- Make the cache path absolute so that `compile` can be invoked
   -- from any working directory.
