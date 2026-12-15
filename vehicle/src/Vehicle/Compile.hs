@@ -21,6 +21,7 @@ import Vehicle.Backend.ITP.Agda
 import Vehicle.Backend.ITP.Core (applyVerificationCacheResults, unsupportedBuiltinFeature)
 import Vehicle.Backend.ITP.Imandra
 import Vehicle.Backend.ITP.Isabelle
+import Vehicle.Backend.ITP.QLLRocq
 import Vehicle.Backend.ITP.Rocq
 import Vehicle.Backend.Loss.JSON
 import Vehicle.Backend.Loss.LogicCompilation (findLogicDeclaration)
@@ -204,6 +205,10 @@ compileToITP roots ITPOptions {..} typedProg = do
         let rocqOptions = RocqOptions absCache outputFile moduleName constructiveReals
         rocqCode <- compileProgToRocq decProg' rocqOptions
         writeRocqFile outputFile rocqCode
+      QLLRocq -> do
+        let qllRocqOptions = QLLRocqOptions absCache outputFile moduleName constructiveReals
+        qllRocqCode <- compileProgToQLLRocq decProg' qllRocqOptions
+        writeQLLRocqFile outputFile qllRocqCode
       Isabelle -> do
         let isabelleOptions = IsabelleOptions outputFile moduleName
         isabelleCode <- compileProgToIsabelle decProg' isabelleOptions

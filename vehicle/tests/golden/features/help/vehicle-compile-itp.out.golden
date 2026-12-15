@@ -11,6 +11,7 @@ Available options:
   -t,--target TARGET       The target to export to. Supported options: 
                              * Agda
                              * Rocq
+                             * QLLRocq
                              * Isabelle
                              * Imandra
   -s,--specification FILE  The .vcl file containing the specification.

@@ -67,6 +67,7 @@ logicIdentifier = \case
 data InteractiveTheoremProverID
   = Agda
   | Rocq
+  | QLLRocq
   | Isabelle
   | Imandra
   deriving stock (Eq, Show, Read, Bounded, Enum)

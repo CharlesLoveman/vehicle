@@ -42,6 +42,12 @@
     "produces": ["Rocq.v"]
   },
   {
+    "name": "QLLRocq",
+    "run": "vehicle compile itp -s spec.vcl -t QLLRocq -o QLLRocq.v",
+    "needs": ["spec.vcl"],
+    "produces": ["QLLRocq.v"]
+  },
+  {
     "name": "Isabelle",
     "run": "vehicle compile itp -s spec.vcl -t Isabelle -o isabelle/Isabelle.thy",
     "needs": [

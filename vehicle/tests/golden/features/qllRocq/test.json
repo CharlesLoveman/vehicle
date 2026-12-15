@@ -1,0 +1,8 @@
+[
+  {
+    "name": "QLLRocq",
+    "run": "vehicle export -t QLLRocq -s spec.vcl -o QLLRocq.v",
+    "needs": ["spec.vcl"],
+    "produces": ["QLLRocq.v"]
+  }
+]

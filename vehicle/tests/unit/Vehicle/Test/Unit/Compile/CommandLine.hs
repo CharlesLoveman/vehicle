@@ -165,6 +165,31 @@ exportModeTests =
                       constructiveReals = False,
                       useCacheResults = False
                     }
+          },
+      parserTest
+        "qllRocq"
+        "vehicle export \
+        \--target QLLRocq \
+        \--specification test/spec.vcl \
+        \--output test/spec_qll.v"
+        $ Options
+          { globalOptions = defaultGlobalOptions,
+            modeOptions =
+              Just $
+                Export $
+                  ExportOptions
+                    { target = QLLRocq,
+                      specification = Just "test/spec.vcl",
+                      declarationsToCompile = mempty,
+                      networkLocations = mempty,
+                      datasetLocations = mempty,
+                      parameterValues = mempty,
+                      output = Just "test/spec_qll.v",
+                      moduleName = Nothing,
+                      verificationCache = Nothing,
+                      constructiveReals = False,
+                      useCacheResults = False
+                    }
           }
     ]
 
