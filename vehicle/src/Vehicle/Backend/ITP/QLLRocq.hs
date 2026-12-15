@@ -24,7 +24,7 @@ import Data.Text.Internal.Read qualified as Text.Read
 import Data.Version (makeVersion)
 import GHC.Real (denominator, numerator)
 import Prettyprinter hiding (hcat, hsep, vcat, vsep)
-import Vehicle.Backend.ITP.Core (FiniteQuantifierArgs, builtinAppArgs)
+import Vehicle.Backend.ITP.Core (ComparisonType (..), FiniteQuantifierArgs (..), builtinAppArgs, decideIfPointwiseOrReductionComparison, finiteQuantifierBinderAndBody, getFiniteQuantifierArgs, indexQuantifierSize, isScalarBoolTensorType, unsupportedBuiltinFeature, unsupportedQuantifierArgsFeature)
 import Vehicle.Backend.Prelude
 import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
@@ -658,19 +658,203 @@ compileApp fun args = case fun of
 -- (referencing 'rawValueIds') so it can be compiled in 'RawTensorType' mode
 -- and lifted into a QLL @term@ via @(e.[::])%:C@.
 isRawTensorExpr :: DeclClassification -> Expr DecidabilityBuiltin -> Bool
-isRawTensorExpr _classification _expr = developerError "TODO: implement isRawTensorExpr"
+isRawTensorExpr classification@DeclClassification {..} = \case
+  FreeVar _ ident -> Set.member ident rawValueIds
+  App (Builtin _ (StandardBuiltinFunction AtTensor)) args ->
+    case NonEmpty.filter (not . wasInsertedByCompiler) args of
+      tensorArg : _ -> isRawTensorExpr classification (argExpr tensorArg)
+      _ -> False
+  _ -> False
 
 -- | Check whether a proposition is a decidable @Index@ or @Nat@ comparison
 -- (e.g. @i != j@) that should be compiled as a Rocq @if ... then ... else ftrue@
 -- guard in @formula@.
 isDecidableIndexOrNatProp :: Expr DecidabilityBuiltin -> Bool
-isDecidableIndexOrNatProp _expr = developerError "TODO: implement isDecidableIndexOrNatProp"
+isDecidableIndexOrNatProp = \case
+  App (Builtin _ (DecidabilityBuiltinFunction (PropCompareIndex _))) _ -> True
+  App (Builtin _ (DecidabilityBuiltinFunction (PropCompareNat _))) _ -> True
+  App (Builtin _ (StandardBuiltinFunction (CompareIndex _))) _ -> True
+  App (Builtin _ (StandardBuiltinFunction (CompareNat _))) _ -> True
+  App (Builtin _ (DecidabilityBuiltinFunction BoolTensorToProp)) [arg] ->
+    isDecidableIndexOrNatProp (argExpr arg)
+  _ -> False
 
 -- | Compile a 'DecidabilityBuiltin' application to QLLRocq (handling QLL
 -- @term@ arithmetic, @index@, @lin_ineq@ comparisons, @formula@ connectives
 -- and quantifiers, and raw mathcomp builtins in 'RawTensorType' mode).
 compileBuiltin :: (MonadQLLRocqCompile m) => Provenance -> DecidabilityBuiltin -> [Arg DecidabilityBuiltin] -> m Code
-compileBuiltin _p _b _args = developerError "TODO: implement compileBuiltin"
+compileBuiltin p b args = do
+  mode <- asks typeMode
+  classification <- asks declClassification
+  case b of
+    StandardBuiltinType t -> case t of
+      BoolType -> return $ annotateConstant [] "bool"
+      -- For the Rocq backend, rationals are promoted to reals
+      RatType -> return $ annotateConstant [MathcompImport Reals] "R"
+      UnitType -> return $ annotateConstant [] "unit"
+      NatType -> return $ annotateConstant [] "nat"
+      ListType -> compileApplication [MathcompImport Boot] "seq" args
+      TensorType
+        | isScalarBoolTensorType args -> case mode of
+            QLLTermType -> return $ annotateConstant [VehicleImport VehicleQLL, MathcompImport Reals] "@formula R"
+            RawTensorType -> return $ annotateConstant [] "bool"
+        | otherwise -> compileTensorType args
+      IndexType -> compileNotationAndArgs [MathcompImport Boot] NotAssociative Nothing "'I_$0" (Just "ordinal") args
+      VectorType -> compileNotationAndArgs [MathcompImport Boot] NotAssociative (Just 2) "$0.-tuple $1" Nothing args
+    StandardBuiltinConstructor c -> case c of
+      Nil -> return $ annotateConstant [MathcompImport Boot] "nil"
+      Cons -> compileNotationAndArgs [MathcompImport Boot] RightAssociative (Just 60) "$0 :: $1" (Just "cons") args
+      UnitLiteral -> return $ annotateConstant [] "tt"
+      IndexLiteral n -> return $ compileIndexLiteral n
+      NatLiteral n -> return $ compileNatLiteral n
+      NatTensorLiteral t -> return $ compileTensorLiteral compileNatLiteral t
+      BoolTensorLiteral t -> case mode of
+        QLLTermType -> case (shapeOf t, toList t) of
+          ([], [True]) -> return $ annotateConstant [VehicleImport VehicleQLL] "ftrue"
+          ([], [False]) -> return $ annotateConstant [VehicleImport VehicleQLL] "ffalse"
+          _ -> unsupportedError
+        RawTensorType -> return $ compileTensorLiteral compileBoolLiteral t
+      RatTensorLiteral t -> compileRatTensorLiteral p t
+      EnumLiteral {} -> unsupportedError
+      VectorLiteral -> compileVecLiteral args
+    StandardBuiltinFunction f -> case f of
+      And
+        | mode == QLLTermType -> compilePropAnd args
+        | otherwise -> compileNotationAndArgs [] LeftAssociative (Just 40) "$0 && $1" (Just "andb") args
+      Or
+        | mode == QLLTermType -> compilePropOr args
+        | otherwise -> compileNotationAndArgs [] LeftAssociative (Just 50) "$0 || $1" (Just "orb") args
+      Not
+        | mode == QLLTermType -> compilePropNot args
+        | otherwise -> compileNotationAndArgs [MathcompImport Boot] RightAssociative (Just 35) "~~ $0" (Just "negb") args
+      Implies
+        | mode == QLLTermType -> compilePropImplies args
+        | otherwise -> compileNotationAndArgs [MathcompImport Boot] RightAssociative (Just 55) "$0 ==> $1" (Just "implb") args
+      Add AddNat -> compileNotationAndArgs [MathcompImport Algebra, Open RingScope] LeftAssociative (Just 50) "$0 + $1" (Just "+%R") args
+      Mul MulNat -> compileNotationAndArgs [MathcompImport Algebra, Open RingScope] LeftAssociative (Just 40) "$0 * $1" (Just "*%R") args
+      Add AddRatTensor -> compileNotationAndArgs (arithDeps mode) LeftAssociative (Just 50) "$0 + $1" (Just ("+%" <> (arithCons mode))) args
+      Sub SubRatTensor -> compileNotationAndArgs (arithDeps mode) LeftAssociative (Just 50) "$0 - $1" Nothing args
+      Mul MulRatTensor -> compileNotationAndArgs (arithDeps mode) LeftAssociative (Just 40) "$0 * $1" (Just ("*%" <> (arithCons mode))) args
+      Div DivRatTensor -> compileNotationAndArgs (arithDeps mode) LeftAssociative (Just 40) "$0 / $1" Nothing args
+      Neg NegRatTensor -> compileNotationAndArgs (arithDeps mode) RightAssociative (Just 35) "- $0" (Just ("-%" <> (arithCons mode))) args
+      Min MinRatTensor -> unsupportedError
+      Max MaxRatTensor -> unsupportedError
+      CompareIndex op -> compileIndexOrNatComparison op args
+      CompareNat op -> compileIndexOrNatComparison op args
+      CompareRatTensor op -> case decideIfPointwiseOrReductionComparison args of
+        Pointwise as -> compileQLLComparison op as
+        Reduced as -> compileQLLComparison op as
+      FoldList -> compileApplication [MathcompImport Boot] "foldr" args
+      MapList -> compileApplication [MathcompImport Boot] "map" args
+      ReverseList -> compileApplication [MathcompImport Boot] "rev" args
+      AppendList {} -> unsupportedError
+      ReduceAndTensor -> unsupportedError
+      ReduceOrTensor -> unsupportedError
+      ReduceAddRatTensor -> unsupportedError
+      ReduceMinRatTensor -> unsupportedError
+      ReduceMaxRatTensor -> unsupportedError
+      ReduceMulRatTensor -> unsupportedError
+      ConstTensor
+        | mode == QLLTermType -> compileNotationAndArgs [VehicleImport VehicleQLL, Open QLLScope] NotAssociative (Just 2) "$0%:C" (Just "const") args
+        | otherwise -> compileApplication [MathcompImport Algebra] "const_t" args
+      QuantifyRatTensor q _ -> compileTensorQuantifier p q args
+      AtTensor
+        | mode == QLLTermType -> compileAtTensor classification args
+        | otherwise -> compileNotationAndArgs [MathcompImport Algebra, Open RingScope] NotAssociative (Just 30) "$0 ^^ $1" (Just "nindex") args
+      If -> compileNotationAndArgs [MathcompImport Boot] NotAssociative (Just 200) "if $0 then $1 else $2" Nothing args
+      ForeachTensor
+        | mode == RawTensorType -> compileApplication [MathcompImport Algebra] "nstack" args
+        | otherwise -> unsupportedError
+      StackTensor
+        | mode == RawTensorType -> compileStack args
+        | otherwise -> unsupportedError
+      Transpose -> unsupportedError
+      AtVector -> compileApplication [MathcompImport Boot] "tnth" args
+      ForeachVector -> compileApplication [VehicleImport VehicleUtils] "foreachTuple" args
+      QuantifyRecord q -> unsupportedError
+      SearchRatTensor {} -> unsupportedError
+      WhereTensor {} -> unsupportedError
+      Case {} -> unsupportedError
+      EnumToIndex {} -> unsupportedError
+      EnumFromIndex {} -> unsupportedError
+      Iterate -> unsupportedError
+      Pow {} -> unsupportedError
+      Log {} -> unsupportedError
+      Exp {} -> unsupportedError
+    DecidabilityBuiltinFunction f -> case f of
+      PropType -> return $ annotateConstant [VehicleImport VehicleQLL, MathcompImport Reals] "@formula R"
+      PropTrue -> return $ annotateConstant [VehicleImport VehicleQLL] "ftrue"
+      PropFalse -> return $ annotateConstant [VehicleImport VehicleQLL] "ffalse"
+      PropNot -> compilePropNot args
+      PropAnd -> compilePropAnd args
+      PropOr -> compilePropOr args
+      PropImplies -> compilePropImplies args
+      PropCompareIndex op -> compileIndexOrNatComparison op args
+      PropCompareNat op -> compileIndexOrNatComparison op args
+      PropCompareRatTensor op -> compileQLLComparison op args
+      BoolTensorToProp -> case args of
+        [arg] -> compileExpr (argExpr arg)
+        _ -> developerError "BoolTensorToProp: expected a single argument"
+      BoolVectorToProp -> monoError
+      PropQuantifyFinite q -> do
+        let finiteArgs = getFiniteQuantifierArgs args
+        case indexQuantifierSize finiteArgs of
+          Just {} -> compileIndexQuantifier q finiteArgs
+          Nothing -> do
+            let (binder, body) = finiteQuantifierBinderAndBody finiteArgs
+            compileTypeLevelQuantifier q [binder] body
+      PropQuantifyInList q -> unsupportedError
+      PropNaryProduct -> unsupportedError
+      PropNaryProductForeach -> unsupportedError
+      PropNaryProductAt -> unsupportedError
+    DecidabilityBuiltinTypeClass {} -> monoError
+    DecidabilityBuiltinTypeClassOp {} -> monoError
+    StandardBuiltinDerivedFunction f -> compileDerivedFunction p f args
+  where
+    unsupportedError = throwError [UnimplementedFeature p (unsupportedBuiltinFeature b "QLLRocq")]
+
+    monoError :: a
+    monoError =
+      developerError $
+        "Monomorphisation should have got rid of"
+          <+> quotePretty (show b)
+
+    arithDeps mode = case mode of
+      QLLTermType -> [VehicleImport VehicleQLL, Open QLLScope]
+      RawTensorType -> [MathcompImport Algebra]
+
+    arithCons mode = case mode of
+      QLLTermType -> "qll"
+      _ -> "R"
+
+    compilePropImplies = \case
+      [lhs, rhs]
+        | isDecidableIndexOrNatProp (argExpr lhs) ->
+            compileNotationAndArgs
+              [MathcompImport Boot, VehicleImport VehicleQLL]
+              NotAssociative
+              (Just 200)
+              "if $0 then $1 else ftrue"
+              Nothing
+              [lhs, rhs]
+      as ->
+        compileNotationAndArgs [VehicleImport VehicleQLL, Open QLLScope] RightAssociative (Just 90) "$0 ==> $1" (Just "fimp") as
+
+    compileAtTensor classification = \case
+      [tArg, iArg]
+        | isRawTensorExpr classification (argExpr tArg) -> do
+            cRaw <-
+              withTypeMode RawTensorType $
+                compileNotationAndArgs [MathcompImport Algebra, Open RingScope] NotAssociative (Just 30) ("$0 ^^ $1") (Just "nindex") [tArg, iArg]
+            return $
+              annotateConstant
+                [VehicleImport VehicleQLL, VehicleImport VehicleUtils, Open QLLScope]
+                (parens (cRaw <> ".[::]") <> "%:C")
+      as -> compileApplication [VehicleImport VehicleQLL, Open QLLScope] (annotateConstant [] "index") as
+
+    compilePropAnd = compileNotationAndArgs [VehicleImport VehicleQLL, Open QLLScope] RightAssociative (Just 80) "$0 /\\ $1" (Just "fand")
+    compilePropOr = compileNotationAndArgs [VehicleImport VehicleQLL, Open QLLScope] RightAssociative (Just 85) "$0 \\/ $1" (Just "for_")
+    compilePropNot = compileNotationAndArgs [VehicleImport VehicleQLL, Open QLLScope] RightAssociative (Just 75) "~ $0" (Just "fnot")
 
 -- | Compile a tensor comparison into a @formula@ over @lin_ineq@:
 -- @Le@/@Lt@/@Eq@ -> @atom (x <=/< /== y)@, @Ge@/@Gt@ -> swapped @atom (y <=/< x)@,
@@ -695,8 +879,8 @@ compileTensorQuantifier _p _q _args = developerError "TODO: implement compileTen
 -- | Compile a finite quantifier over @Index n@ directly into @fforall_idx@ or
 -- @fexists_idx@ in @formula@ (e.g. @fforall_idx (fun i => ...)@), supporting
 -- both concrete and symbolic @n@ in any polarity.
-compileIndexQuantifier :: (MonadQLLRocqCompile m) => Provenance -> Quantifier -> FiniteQuantifierArgs -> m Code
-compileIndexQuantifier _p _q _finiteArgs = developerError "TODO: implement compileIndexQuantifier"
+compileIndexQuantifier :: (MonadQLLRocqCompile m) => Quantifier -> FiniteQuantifierArgs -> m Code
+compileIndexQuantifier _q _finiteArgs = developerError "TODO: implement compileIndexQuantifier"
 
 -- | Compile a Rocq type-level quantifier (@forall@ / @exists@).
 compileTypeLevelQuantifier ::
@@ -760,6 +944,11 @@ compileTensorLiteral compileElement t = annotate ([MathcompImport Algebra, Open 
     toTensor shape values = case shape of
       [] -> "ntensor_of_tuple (x := " <> pretty (length values) <> "%:posnat) [tuple of" <+> concatWith (surround " :: ") values <> " :: [::]]"
       _ -> "nstack_tuple (x := " <> pretty (length values) <> "%:posnat) [tuple of" <+> concatWith (surround " :: ") values <> " :: [::]]"
+
+compileBoolLiteral :: Bool -> Code
+compileBoolLiteral = \case
+  True -> "true"
+  False -> "false"
 
 -- | Compile a rational literal to @(num / denom : R)@.
 compileRealLiteral :: ExtendedRational -> Code
