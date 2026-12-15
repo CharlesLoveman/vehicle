@@ -2,7 +2,8 @@ Usage: vehicle export (-t|--target TARGET) [-s|--specification FILE]
                       [-e|--declaration NAME] [-n|--network NAME:FILE] 
                       [-d|--dataset NAME:FILE] [-p|--parameter NAME:VALUE] 
                       [-o|--output FILE] [-m|--module-name MODULENAME] 
-                      [-c|--cache DIRECTORY] [-r|--constructive-reals]
+                      [-c|--cache DIRECTORY] [-r|--constructive-reals] 
+                      [-q|--use-cache-results]
 
   Export a.vcl specification file to an interactive theorem prover.
 
@@ -45,4 +46,5 @@ Available options:
                            specification. Should be passed when compiling to an
                            ITP.
   -r,--constructive-reals  Use constructive reals instead of mathcomp reals for Rocq.
+  -q,--use-cache-results   Export non-verified properties as negated.Requires --cache.
   -h,--help                Show this help text

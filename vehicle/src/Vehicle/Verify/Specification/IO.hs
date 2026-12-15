@@ -5,6 +5,7 @@ module Vehicle.Verify.Specification.IO
     readSpecificationCacheIndex,
     writeVerificationQuery,
     writePropertyVerificationPlan,
+    readPropertyResult,
     specificationCacheIndexFileName,
     propertyPlanFileName,
   )
@@ -106,6 +107,16 @@ writeVerificationQuery queryFormat verificationCache (queryAddress, queryText) =
   let queryFilePath = calculateQueryFileName verificationCache queryAddress
   writeResultToFile (Just queryOutputForm) (Just queryFilePath) (pretty queryText)
 
+readPropertyResult ::
+  (MonadIO m) =>
+  FilePath ->
+  PropertyAddress ->
+  m Bool
+readPropertyResult verificationCache address = do
+  let resultFile = propertyResultFileName verificationCache address
+  value <- liftIO $ readFile resultFile
+  return $ read value
+
 specificationCacheIndexFileName :: FilePath -> FilePath
 specificationCacheIndexFileName folder =
   folder
@@ -117,3 +128,9 @@ propertyPlanFileName folder propertyAddress =
   folder
     </> calculatePropertyFilePrefix propertyAddress
       <.> propertyVerificationPlanFileExtension
+
+propertyResultFileName :: FilePath -> PropertyAddress -> FilePath
+propertyResultFileName folder propertyAddress =
+  folder
+    </> calculatePropertyFilePrefix propertyAddress
+      <.> propertyVerificationResultFileExtension

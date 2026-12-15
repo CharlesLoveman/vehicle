@@ -133,7 +133,8 @@ exportModeTests =
                       output = Nothing,
                       moduleName = Nothing,
                       verificationCache = Just "local/outputFolder",
-                      constructiveReals = False
+                      constructiveReals = False,
+                      useCacheResults = False
                     }
           },
       parserTest
@@ -161,7 +162,8 @@ exportModeTests =
                       output = Just "test/spec.v",
                       moduleName = Nothing,
                       verificationCache = Nothing,
-                      constructiveReals = False
+                      constructiveReals = False,
+                      useCacheResults = False
                     }
           }
     ]
