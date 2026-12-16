@@ -378,12 +378,12 @@ compileDecl opts = \case
     TypeDecl binderCount -> Just <$> compileFunctionDecl n binderCount t e
     FunctionDecl binderCount Nothing -> Just <$> compileFunctionDecl n binderCount t e
     FunctionDecl _ (Just AnnProperty) -> Just <$> compileProperty opts n e
-    FunctionDecl _ (Just AnnInstance {}) -> throwError [UnimplementedFeature p "Compiling instances to Rocq"]
+    FunctionDecl _ (Just AnnInstance {}) -> throwError [UnimplementedFeature p "Compiling instances to QLLRocq"]
     ProjectionDecl {} -> return Nothing
-    EnumConstructorDecl -> throwError [UnimplementedFeature p "Compiling enums to Rocq"]
+    EnumConstructorDecl -> throwError [UnimplementedFeature p "Compiling enums to QLLRocq"]
   DefRecord p n _ telescope fields _supports ->
     Just <$> compileRecordDecl p n telescope fields
-  DefEnum p _ _ -> throwError [UnimplementedFeature p "Compiling enums to Rocq"]
+  DefEnum p _ _ -> throwError [UnimplementedFeature p "Compiling enums to QLLRocq"]
 
 withTypeMode :: (MonadQLLRocqCompile m) => TypeMode -> m a -> m a
 withTypeMode mode = local (\env -> env {typeMode = mode})
